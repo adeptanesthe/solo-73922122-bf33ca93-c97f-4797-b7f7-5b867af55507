@@ -12,10 +12,18 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from fractions import Fraction
-from typing import Union
+from typing import Optional, Union
 
-from app.models import Anchor, TaskCreate, utc_now
-from app.solver import ContradictionError, Solution, build_solution
+from app.drift import feasible_offsets, suggest_reading
+from app.models import (
+    MAX_RECEIPTS_PER_ORDER,
+    Anchor,
+    DriftOrderCreate,
+    ReceiptCreate,
+    TaskCreate,
+    utc_now,
+)
+from app.solver import ContradictionError, Solution, build_segments, build_solution
 from app.trees import (
     TreeFeatureError,
     Node,
@@ -173,3 +181,204 @@ class TaskStore:
 
 
 store = TaskStore()
+
+
+# ---------- 含水率探头零点偏移排查单 ----------
+
+
+class ReceiptLimitError(ValueError):
+    """回单数超过每单上限 (24 张), 路由层映射为 409。"""
+
+
+def task_f_segments(record: TaskRecord) -> list[tuple[int, int, int]]:
+    """任务的原估重常数段 [(lo, hi, f)], 覆盖整个任务区间。
+
+    只依赖任务创建后不可变的字段 (区间/树/阈值), 与锚点无关;
+    复用求解器的分段逻辑, 不逐点展开。
+    """
+
+    def f_at(x: int) -> int:
+        feats: dict[str, Union[int, float]] = dict(record.base_features)
+        feats["gross_weight"] = record.gross_weight
+        feats[record.moisture_feature] = x
+        return evaluate_forest(record.trees, feats)
+
+    segments = build_segments(record.lo, record.hi, f_at, record.thresholds, {})
+    return [(s.lo, s.hi, s.f) for s in segments]
+
+
+@dataclass
+class ReceiptRecord:
+    seq: int
+    reading: int              # 入单读数 (迟到回单按旧建议号的原读数)
+    measured_dry_weight: int
+    suggestion_id: Optional[int]
+    created_at: datetime
+
+
+@dataclass
+class SuggestionRecord:
+    id: int
+    reading: int
+    worst_case_remaining: int
+    receipt_count_at_issue: int
+    created_at: datetime
+
+
+@dataclass
+class DriftOrderRecord:
+    id: str
+    task_id: str
+    task_lo: int
+    task_hi: int
+    offset_lo: int
+    offset_hi: int
+    tolerance: int
+    candidate_readings: list[int]      # 有序去重后的候选复测读数
+    segments: list[tuple[int, int, int]]  # 开单时任务的原估重常数段快照
+    receipts: list[ReceiptRecord]
+    feasible: list[tuple[int, int]]    # 当前可行偏移区间并 (有序不交)
+    suggestions: list[SuggestionRecord]  # 全部历史建议 (含已撤下的)
+    current_suggestion_id: Optional[int]
+    next_suggestion_id: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class DriftOrderStore:
+    """排查单存储与业务编排。
+
+    回单只会增加约束, 可行偏移集合随回单调不减地缩小; 每次变更后
+    立即重算可行偏移与建议, 因此查询时回单/偏移/建议必然相符。
+    """
+
+    def __init__(self) -> None:
+        self._orders: dict[str, DriftOrderRecord] = {}
+        self._lock = asyncio.Lock()
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        return self._lock
+
+    def get(self, order_id: str) -> DriftOrderRecord:
+        if order_id not in self._orders:
+            raise KeyError(order_id)
+        return self._orders[order_id]
+
+    def all(self) -> dict[str, DriftOrderRecord]:
+        return self._orders
+
+    def suggestion_by_id(
+        self, order: DriftOrderRecord, suggestion_id: int
+    ) -> Optional[SuggestionRecord]:
+        for s in order.suggestions:
+            if s.id == suggestion_id:
+                return s
+        return None
+
+    def current_suggestion(self, order: DriftOrderRecord) -> Optional[SuggestionRecord]:
+        if order.current_suggestion_id is None:
+            return None
+        return self.suggestion_by_id(order, order.current_suggestion_id)
+
+    def _refresh(self, order: DriftOrderRecord) -> None:
+        """按当前全部回单重算可行偏移与建议 (回单只增不减, 重算结果即最新状态)。"""
+        receipts = [(r.reading, r.measured_dry_weight) for r in order.receipts]
+        order.feasible = feasible_offsets(
+            order.segments, receipts, order.offset_lo, order.offset_hi, order.tolerance
+        )
+        result = suggest_reading(
+            order.segments,
+            order.feasible,
+            order.candidate_readings,
+            order.task_lo,
+            order.task_hi,
+            order.tolerance,
+        )
+        if result is None:
+            # 单解/无解/无合规读数/无法保证排除偏移: 撤下当前建议
+            order.current_suggestion_id = None
+            return
+        reading, worst = result
+        current = self.current_suggestion(order)
+        if current is not None and current.reading == reading:
+            current.worst_case_remaining = worst  # 同一读数: 沿用编号, 同步最坏值
+            return
+        suggestion = SuggestionRecord(
+            id=order.next_suggestion_id,
+            reading=reading,
+            worst_case_remaining=worst,
+            receipt_count_at_issue=len(order.receipts),
+            created_at=utc_now(),
+        )
+        order.next_suggestion_id += 1
+        order.suggestions.append(suggestion)
+        order.current_suggestion_id = suggestion.id
+
+    def create_order(
+        self, task: TaskRecord, spec: DriftOrderCreate
+    ) -> DriftOrderRecord:
+        now = utc_now()
+        order = DriftOrderRecord(
+            id=uuid.uuid4().hex,
+            task_id=task.id,
+            task_lo=task.lo,
+            task_hi=task.hi,
+            offset_lo=spec.offset_lo,
+            offset_hi=spec.offset_hi,
+            tolerance=spec.tolerance,
+            candidate_readings=sorted(set(spec.candidate_readings)),
+            segments=task_f_segments(task),
+            receipts=[],
+            feasible=[],
+            suggestions=[],
+            current_suggestion_id=None,
+            next_suggestion_id=1,
+            created_at=now,
+            updated_at=now,
+        )
+        self._refresh(order)
+        self._orders[order.id] = order
+        return order
+
+    def add_receipt(
+        self, order: DriftOrderRecord, payload: ReceiptCreate
+    ) -> DriftOrderRecord:
+        """补交回单并和现有回单一起重算。
+
+        合法回单 (读数在候选内、或引用了本单已发的建议编号) 一律照收,
+        即使它把可行偏移全部排除 —— 此时撤下当前建议即可。
+        """
+        if payload.suggestion_id is not None:
+            suggestion = self.suggestion_by_id(order, payload.suggestion_id)
+            if suggestion is None:
+                raise ValueError(
+                    f"建议编号 {payload.suggestion_id} 在本单不存在"
+                )
+            reading = suggestion.reading  # 迟到回单: 按旧建议号的原读数入单
+        else:
+            assert payload.reading is not None  # 模型层保证二选一
+            reading = payload.reading
+            if reading not in set(order.candidate_readings):
+                raise ValueError(
+                    f"读数 {reading} 不在本单的候选复测读数中"
+                )
+        if len(order.receipts) >= MAX_RECEIPTS_PER_ORDER:
+            raise ReceiptLimitError(
+                f"每单最多 {MAX_RECEIPTS_PER_ORDER} 张回单, 本单已满"
+            )
+        order.receipts.append(
+            ReceiptRecord(
+                seq=len(order.receipts) + 1,
+                reading=reading,
+                measured_dry_weight=payload.measured_dry_weight,
+                suggestion_id=payload.suggestion_id,
+                created_at=utc_now(),
+            )
+        )
+        self._refresh(order)
+        order.updated_at = utc_now()
+        return order
+
+
+drift_store = DriftOrderStore()
